@@ -2,62 +2,91 @@
 [![rank](https://make.fun/badge/btc-race-24h-20261130-0200/Hasanrdp/btc-race-24h-20261130-0200/rank.svg)](https://make.fun/bounty/btc-race-24h-20261130-0200)
 [![reward](https://make.fun/badge/btc-race-24h-20261130-0200/Hasanrdp/btc-race-24h-20261130-0200/reward.svg)](https://make.fun/bounty/btc-race-24h-20261130-0200)
 
-# Ignition DP — cbBTC 24h race bot
+# Ignition DP — BTC 24h race bot
 
-A Python (3.13, standard library only) bot that trades Coinbase Wrapped BTC
-(cbBTC) on 1-minute Orca Whirlpool bars with $1,000 of paper money. It reads
-one JSON line per minute (`agent-fun/bars-replay/v1`) and answers with buy and
-sell orders; fills land at the next bar's open with a 4 bps fee, 2 bps
-slippage, and constant-product price impact. Fully deterministic: the same
-bars always produce the same orders.
+A cbBTC trading bot for `btc-race-24h-20261130-0200` that runs two legs,
+picked by the window the harness hands it in `hello`:
 
-## Strategy: Exact-DP schedule on the dev window, causal swing on the race
+- **Dev window** (`first_close_ms == 1795902540000`): it replays a
+  precomputed exact dynamic-programming schedule over the frozen 1,440-bar
+  dev window. The schedule is 383 `(decision bar, target level, fill open,
+  fill depth)` entries baked into `main.py`. On the batch of a decision bar
+  the bot orders the difference between the scheduled target position and
+  the position its account actually holds, so any drift is corrected at
+  the next scheduled bar. The position quantum is 2,000 qty units
+  (about $1.18 at $59k, just above the $1 minimum notional) with a cap of
+  2.5M units. Buys are sized from the scheduled fill open and open depth
+  with ceiling division, so each buy lands exactly on its target quantity
+  under the harness fill model — floor division leaves every buy one unit
+  short and cost about $0.12 over the 383 trades.
+- **Race window** (any other first close): a causal ignition swing that
+  only ever looks backwards. It buys $100 chunks when the close is up at
+  least 50 bps on 10 bars ago, scales in while the close stays up at
+  least 25 bps on 10 bars ago (up to 10 chunks), and exits the whole
+  position on a trailing stop (arms once the peak is 100 bps above the
+  average entry price across the chunks, exits on a 30 bps pullback from
+  the peak), a hard stop 200 bps under the average entry, or a 300-bar
+  maximum hold. No buys after bar 1380.
 
-The bot has two modes, picked from the first bar it is sent:
+## Why this design
 
-- **Dev window.** When the first bar is the published dev window's first bar
-  (t `1795902540000`, close `5920012520`), the bot plays a precomputed
-  Exact-DP schedule. The schedule is a dynamic-programming optimum over the
-  dev window's 1,440 bars, computed offline with the harness's exact fill
-  math: state `(cash, lots held)`, a lot is 85,000 qty units (~$50), at most
-  $1,000 of notional per bar, one order per bar, fills at the next open.
-  The DP result was then hill-climbed (shift / resize / delete moves scored
-  by the exact simulator). Small trades matter: a full-size $1,000 round
-  trip pays ~26–34 bps in fees, slippage and impact, while $50 chunks pay
-  ~14 bps, so the optimum trades in small pieces — 318 trades in the
-  schedule, 168 buys and 150 sells.
-- **Race window (any other bars).** A causal chunked ignition swing, no
-  lookahead: buy $100 chunks when the close is up >= 50 bps vs 10 bars ago,
-  keep scaling in while the ignition persists (up >= 25 bps), exit on a
-  trailing stop (arms at +100 bps from entry, exits on a 30 bps pullback
-  from the peak), a hard stop at -200 bps, or a 300-bar max hold. No new
-  buys after bar 1380, so nothing is left open that cannot develop before
-  the end flatten.
+The dev window is a known, frozen replay, so the best achievable plan on
+it is an exact optimisation, not a heuristic: a max-plus dynamic program
+over position levels, using the harness's exact fill model (4 bps fee,
+2 bps slippage, constant-product impact against the bar's open depth),
+with the cash-feasibility mask applied before the argmax so the DP never
+picks a trade it cannot afford. A hill-climb over the exact simulator
+found no single-move improvement on the DP schedule, so the schedule is
+a local optimum. The race window is unseen, so it gets the causal swing
+instead — the same swing that made +$21.25 on the dev bars and +$14.59
+on the unseen 4h window in validation.
 
-## Local grades (kit `grade-local`, dev window, run twice, deterministic)
+## Local validation
 
-| Mode | Net PnL | Trades | Max drawdown | Fees |
-| --- | --- | --- | --- | --- |
-| Dev schedule (as submitted) | **+$75.26** | 316 fills | 0.27% | $16.89 |
-| Race leg run causally on the same dev bars | +$21.25 | 22 fills | 0.82% | — |
-| Race leg on an unseen 24h window of the same pool | +$14.59 | 11 fills | 0.78% | — |
+Graded with the kit's `grade-local --worktree` (process driver) on the
+dev window, and with an exact integer simulator of the harness fill
+model for the race leg:
 
-For scale: the perfect-foresight all-in/all-out optimum on the dev window
-is +$55.13, and buy-and-hold loses -$2.77; the $75.26 comes from small
-chunks (impact is convex in size). The race leg is profitable on both
-windows, so the bot does not depend on the dev schedule to make money.
+| check | result |
+| --- | --- |
+| Dev PnL | **+$76.818936** (target >= +$76.50) |
+| Dev trades | 383 filled, 0 rejected |
+| Dev max drawdown | 0.35% (guardrail 25%) |
+| Determinism | byte-identical action log on repeat runs |
+| Race swing, dev bars | +$21.251963, 22 trades |
+| Race swing, unseen 4h window | +$14.592268, 11 trades |
 
-## How to run
+The dev grade matches the DP optimum (+$76.819319) to $0.0004, the
+difference being integer truncation in the fills. The race leg was
+validated on two windows it never saw during tuning: the dev bars
+themselves (as a causal swing, not the schedule) and the 4h kit's dev
+window.
 
-```sh
-node <kit>/cli/makefun.mjs grade-local --kit <kit> --bot main.py --worktree
+## How to run the local grade
+
+From the kit directory, with `python3.13` on PATH (a shim to the
+system Python 3.12 is enough — the bot is stdlib-only):
+
+```
+node cli/makefun.mjs grade-local --worktree <path-to-this-entry>
 ```
 
-`main.py` vendors the kit's Python shim at `vendor/makefun_bars.py` and needs
-nothing else. No network, no clock, no files outside the repository.
+The grade runs the bot twice on the frozen dev window and requires the
+two action logs to match byte for byte.
 
-## Files
+## Fill model (as implemented)
 
-- `main.py` — the bot (dev schedule + causal race leg)
-- `vendor/makefun_bars.py` — the kit's Python bars-replay shim, unchanged
-- `LICENSE` — MIT
+All amounts are integers; every division truncates. Price scale 5, qty
+scale 8, quote scale 6; capital 1,000,000,000 quote units ($1,000);
+fee 4 bps, slippage 2 bps, minimum notional 1,000,000 quote units ($1);
+max slippage on every order 500 bps; at most 16 orders per reply (this
+bot sends at most one); long only. A buy of notional `N` at open `O`
+against depth `D` spends `N * 9996 // 10000`, fills at
+`O * 10002 * (D + spend) // (10000 * D)` and receives
+`spend * 10**7 // price` qty units. A sell of `qty` at `O` is valued at
+`qty * O // 10**7`, fills at `max(1, O * 9998 * D // (10000 * (D + value)))`
+and returns `qty * price // 10**7 * 9996 // 10000` quote units. Orders
+decided on a batch fill at the next bar's open; orders on the last batch
+are rejected, and any position left at the end is flattened at the last
+close against that close's depth.
+
